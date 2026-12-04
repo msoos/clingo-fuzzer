@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import signal
+import threading
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,10 @@ def signature(out):
     return msg.split(":")[0]
 
 
+def recheck_cmd(args, dst, opts):
+    return shlex.join([FUZZ, *set_arg(set_arg(args, "--check", dst), "--cand", " ".join(opts)), "--no-known"])
+
+
 def run_fuzz(args, timeout):
     """fuzz.py --check in its own process group, so that a timeout also kills its clingo runs."""
     p = subprocess.Popen([sys.executable, FUZZ, *args, "--no-known"], stdout=subprocess.PIPE,
@@ -68,10 +73,23 @@ def run_fuzz(args, timeout):
 
 
 class Oracle:
-    def __init__(self, args, sig, tmpdir, suffix, timeout):
+    """Does the bug reproduce? Every smaller reproduction is written to dst at once, so minimizing can be aborted."""
+    def __init__(self, args, sig, tmpdir, suffix, timeout, dst):
         self.args, self.sig, self.tmpdir, self.suffix, self.timeout = args, sig, tmpdir, suffix, timeout
+        self.dst, self.best, self.lock = dst, None, threading.Lock()
         self.cache = {}
         self.calls = 0
+
+    def save(self, text, opts):
+        with self.lock:
+            if self.best is not None and (len(text), len(opts)) >= self.best:
+                return
+            self.best = (len(text), len(opts))
+            for path, data in ((self.dst, text),
+                               (os.path.splitext(self.dst)[0] + ".cmd", recheck_cmd(self.args, self.dst, opts) + "\n")):
+                with open(path + ".tmp", "w") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
 
     def __call__(self, text, opts):
         key = (text, tuple(opts))
@@ -84,6 +102,8 @@ class Oracle:
             out, rc = run_fuzz(a, self.timeout)
             os.unlink(path)
             self.cache[key] = rc == 1 and signature(out) == self.sig
+            if self.cache[key]:
+                self.save(text, opts)
         return self.cache[key]
 
 
@@ -291,7 +311,9 @@ def main():
         sys.exit(1)
     print(f"Signature: {sig}")
     ext = os.path.splitext(src)[1] or ".lp"
-    oracle = Oracle(args, sig, os.path.dirname(os.path.abspath(src)), ext, timeout)
+    dst = os.path.splitext(src)[0] + "_min" + ext
+    oracle = Oracle(args, sig, os.path.dirname(os.path.abspath(src)), ext, timeout, dst)
+    print(f"Writing each smaller reproduction to {dst} (re-check command in {os.path.splitext(dst)[0]}.cmd)")
     lines = [x for x in open(src).read().splitlines() if x.strip()]
     opts = shlex.split(get_arg(args, "--cand"))
 
@@ -324,12 +346,9 @@ def main():
                 lines[i] = show_aspif(reduce_aspif(st, rebuild, lambda t: oracle(t, opts), pool))
             print(f"Inside statements: done  [{oracle.calls} checks]")
 
-    dst = os.path.splitext(src)[0] + "_min" + ext
-    with open(dst, "w") as f:
-        f.write(text(lines))
+    oracle.save(text(lines), opts)
     print(f"Wrote {dst}:\n{text(lines)}", end="")
-    final = set_arg(set_arg(args, "--check", dst), "--cand", " ".join(opts))
-    print("Re-check: " + shlex.join([FUZZ, *final, "--no-known"]))
+    print("Re-check: " + recheck_cmd(args, dst, opts))
 
 
 if __name__ == "__main__":
