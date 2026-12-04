@@ -28,6 +28,8 @@ def check(ng, ground, pipe, copts, binary):
         else:
             tmp = fuzz.ground_to(pipe, ng, gopts)
             inputs = [tmp]
+            if pipe == "aspif" and fuzz.options.clingo6:  # clingo 6 does not read aspif
+                binary = os.path.join(os.path.dirname(binary), "clasp")
         cand = fuzz.solve(binary, inputs, sopts + extra)
         try:
             fuzz.compare(task, ref, cand, "aspif" if task == "opt" else "direct")
@@ -81,8 +83,8 @@ def parse():
     p.add_argument("--seed", type=int)
     p.add_argument("--only", type=int, default=2**40)
     p.add_argument("--tout", type=float, default=5)
-    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel", "bin", "clingo"))
-    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan", "bin", "clingo"))
+    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel20", "bin", "clingo"))
+    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan20", "bin", "clingo"))
     p.add_argument("--asan-perc", type=int, default=15)
     p.add_argument("--outdir", default=os.path.join(HERE, "out"))
     p.add_argument("--keep", action="store_true")

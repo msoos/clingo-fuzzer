@@ -212,7 +212,15 @@ def one_test(seed, stats):
     stats["tests"] += 1
     keep = False
     try:
-        run([options.clingo, "--mode=gringo", t["prog"]], outfile=ground)
+        if fuzz.options.clingo6:  # aspif v2: the steps below are built from v1 statements
+            run([options.clingo, "--convert=aspif", t["prog"]], outfile=ground + ".v2")
+            try:
+                run([os.path.join(os.path.dirname(options.clingo), "lpconvert"), "--format=aspif-v1", ground + ".v2"],
+                    outfile=ground)
+            finally:
+                os.unlink(ground + ".v2")
+        else:
+            run([options.clingo, "--mode=gringo", t["prog"]], outfile=ground)
         lines = [l for l in open(ground).read().splitlines()[1:] if l.strip() and l.strip() != "0"]
         lines = [l for l in lines if l.startswith(("1 ", "4 ", "2 ", "7 "))]
         with open(inc, "w") as f:
@@ -251,9 +259,9 @@ def parse():
     p.add_argument("--seed", type=int)
     p.add_argument("--only", type=int, default=2**40)
     p.add_argument("--tout", type=float, default=5)
-    p.add_argument("--clasp", default=os.path.join(HERE, "..", "build", "rel", "bin", "clasp"))
-    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel", "bin", "clingo"))
-    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan", "bin", "clasp"))
+    p.add_argument("--clasp", default=os.path.join(HERE, "..", "build", "rel20", "bin", "clasp"))
+    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel20", "bin", "clingo"))
+    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan20", "bin", "clasp"))
     p.add_argument("--asan-perc", type=int, default=15)
     p.add_argument("--outdir", default=os.path.join(HERE, "out"))
     p.add_argument("--keep", action="store_true")
@@ -268,7 +276,7 @@ def parse():
 
 if __name__ == "__main__":
     options = parse()
-    sys.argv = [sys.argv[0], "--tout", str(options.tout), "--outdir", options.outdir]
+    sys.argv = [sys.argv[0], "--tout", str(options.tout), "--outdir", options.outdir, "--clingo", options.clingo]
     fuzz.options = fuzz.parse()
     os.makedirs(options.outdir, exist_ok=True)
     if options.check:
