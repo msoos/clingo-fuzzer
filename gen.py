@@ -22,9 +22,9 @@ rnd = random.Random(a.seed)
 GEN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cnfgen")
 # size arguments of the CNF generators (as in count_fuzzer)
 CNF_SIZES = {
-    "small": {"biere": "10 25 1", "brummayer": "-i 5 -I 25", "csp": "-n 4 -N 10", "blocks": "-n 15 -N 40"},
-    "normal": {"biere": "40 120 2", "brummayer": "-i 15 -I 70", "csp": "-n 20 -N 80", "blocks": "-n 100 -N 400"},
-    "big": {"biere": "80 300 3", "brummayer": "-i 30 -I 150", "csp": "-n 60 -N 250", "blocks": "-n 300 -N 1500"},
+    "small": {"biere": "20 50 1", "brummayer": "-i 10 -I 40", "csp": "-n 10 -N 25", "blocks": "-n 40 -N 100"},
+    "normal": {"biere": "150 500 2", "brummayer": "-i 30 -I 120", "csp": "-n 100 -N 400", "blocks": "-n 500 -N 2000"},
+    "big": {"biere": "300 800 3", "brummayer": "-i 50 -I 220", "csp": "-n 200 -N 800", "blocks": "-n 700 -N 2800"},
 }
 
 
@@ -51,7 +51,7 @@ def gen_cnf():
 
 
 # a structured CNF as the core of the program, so that the solver has to search
-core = rnd.random() < 0.75
+core = rnd.random() < 0.85
 if core:
     cnfgen, natoms, cnf = gen_cnf()
 else:

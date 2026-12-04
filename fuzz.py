@@ -664,7 +664,7 @@ def check_hang(cmd, ref_time):
 def one_test(seed):
     random.seed(seed)
     t = {"seed": seed, "task": options.task or random.choices(TASKS, [6, 1, 3, 1])[0],
-         "size": options.size or random.choices(["small", "normal", "big"], [3, 6, 1])[0],
+         "size": options.size or random.choices(["small", "normal", "big"], [1, 4, 2])[0],
          "gseed": random.randint(0, 2**62), "reifiable": random.random() < 0.3, "neg": random.random() < 0.4}
     t["k"] = options.k or {"solve": 1, "opt": random.choice([1, 1, 1, 2, 5, 20])}.get(
         t["task"], random.choice([2, 3, 5, 10, 20]))
