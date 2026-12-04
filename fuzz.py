@@ -691,7 +691,9 @@ def one_test(seed):
                 stats["skips"] += 1
                 outcome = "timeout"
                 # reify/text and ASan runs are legitimately much slower than the reference
-                if pipe in ("direct", "aspif") and binary == options.clingo and ref_time < options.tout / 50:
+                # without learning or a heuristic, search on the CNF cores is exponential
+                blind = any(o in ("--no-lookback", "--heuristic=none") for o in copts)
+                if pipe in ("direct", "aspif") and binary == options.clingo and ref_time < options.tout / 50 and not blind:
                     check_hang(e.cmd, ref_time)
             except Skip as e:
                 stats["skips"] += 1
