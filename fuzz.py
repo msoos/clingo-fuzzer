@@ -287,8 +287,8 @@ def term_conds(prog):
     for term, cond in TERM_SHOW.findall(open(prog).read()):
         cube = []
         for lit in cond.split(", "):
-            if lit.startswith("not not "):  # equivalent to the atom in every model
-                cube.append((lit[8:], True))
+            if lit.startswith("not not "):
+                cube.append((lit[8:], None))
             elif lit.startswith("not "):
                 cube.append((lit[4:], False))
             else:
@@ -300,14 +300,14 @@ def term_conds(prog):
 def term_consequences(t, kind, pipe):
     """Consequences of clingo 6 show terms: conditions are evaluated on the consequences of their
     atoms (clasp's TermOutput::isTrue), or on those of whole cubes when reified (meta20.lp's conjunction/1).
-    Returns None if the program has none."""
+    Returns (consequences, terms to ignore) or None if the program has none."""
     conds = term_conds(t["prog"])
     if not conds:
         return None
     if "term_ref" not in t:
         atoms = sorted({a for cubes in conds.values() for cube in cubes for a, _ in cube})
         extra = [f"#show fz_atom({i}) : {a}." for i, a in enumerate(atoms)]
-        extra += [f"#show fz_cube({j},{i}) : {', '.join(a if pos else 'not ' + a for a, pos in cube)}."
+        extra += [f"#show fz_cube({j},{i}) : {', '.join(('not not ' if pos is None else '' if pos else 'not ') + a for a, pos in cube)}."
                   for j, cubes in enumerate(conds.values()) for i, cube in enumerate(cubes)]
         aug = unique_file("terms", ".lp")
         try:
@@ -323,7 +323,12 @@ def term_consequences(t, kind, pipe):
     agg = frozenset.union if kind == "brave" else frozenset.intersection
     cons = agg(*map(frozenset, models))
     want = set(agg(*plain))
+    # the grounder turns "not not a" into "not aux" with aux :- not a, which clasp evaluates as "aux is not a
+    # consequence", i.e. the result depends on the grounder's encoding
+    ignore = {term for term, cubes in conds.items() if any(pos is None for cube in cubes for _, pos in cube)}
     for j, (term, cubes) in enumerate(conds.items()):
+        if term in ignore:
+            continue
         for i, cube in enumerate(cubes):
             if pipe == "reify":
                 ok = f"fz_cube({j},{i})" in cons
@@ -332,7 +337,7 @@ def term_consequences(t, kind, pipe):
             if ok:
                 want.add(term)
                 break
-    return frozenset(want)
+    return frozenset(want - ignore), frozenset(ignore)
 
 
 def compare(task, ref, cand, kind, cons_want=None):
@@ -348,15 +353,16 @@ def compare(task, ref, cand, kind, cons_want=None):
             raise Bug("optimal models differ: " + diff_msg(a, b, "ref", "cand"))
         return
     a, b = distinct(ref.models), distinct(cand.models)
+    ignore = cons_want[1] if cons_want is not None else frozenset()
     if kind == "brave":
-        want = cons_want if cons_want is not None else frozenset().union(*a) if a else None
-        got = cand.models[-1] if cand.models else None
+        want = cons_want[0] if cons_want is not None else frozenset().union(*a) if a else None
+        got = cand.models[-1] - ignore if cand.models else None
         if want != got:
             raise Bug(f"brave consequences: want {sorted(want or [])} got {sorted(got or [])}")
         return
     if kind == "cautious":
-        want = cons_want if cons_want is not None else frozenset.intersection(*a) if a else None
-        got = cand.models[-1] if cand.models else None
+        want = cons_want[0] if cons_want is not None else frozenset.intersection(*a) if a else None
+        got = cand.models[-1] - ignore if cand.models else None
         if want != got:
             raise Bug(f"cautious consequences: want {sorted(want or [])} got {sorted(got or [])}")
         return
