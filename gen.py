@@ -22,9 +22,9 @@ rnd = random.Random(a.seed)
 GEN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cnfgen")
 # size arguments of the CNF generators (as in count_fuzzer)
 CNF_SIZES = {
-    "small": {"biere": "5 12 1", "brummayer": "-i 3 -I 12", "csp": "-n 3 -N 6", "blocks": "-n 6 -N 16"},
-    "normal": {"biere": "8 20 2", "brummayer": "-i 3 -I 20", "csp": "-n 4 -N 10", "blocks": "-n 10 -N 35"},
-    "big": {"biere": "15 40 2", "brummayer": "-i 5 -I 30", "csp": "-n 5 -N 12", "blocks": "-n 20 -N 50"},
+    "small": {"biere": "10 25 1", "brummayer": "-i 5 -I 25", "csp": "-n 4 -N 10", "blocks": "-n 15 -N 40"},
+    "normal": {"biere": "40 120 2", "brummayer": "-i 15 -I 70", "csp": "-n 20 -N 80", "blocks": "-n 100 -N 400"},
+    "big": {"biere": "80 300 3", "brummayer": "-i 30 -I 150", "csp": "-n 60 -N 250", "blocks": "-n 300 -N 1500"},
 }
 
 
@@ -225,7 +225,7 @@ def gen_rule(kind):
 
 def gen_core():
     """The CNF's clauses as constraints, rules, disjunctions or aggregates over partly guessed atoms."""
-    guessed = set(rnd.sample(range(natoms), int(natoms * rnd.choice([1.0, 0.9, 0.7, 0.5]))))
+    guessed = set(rnd.sample(range(natoms), int(natoms * rnd.choice([1.0, 1.0, 0.9, 0.7]))))
     res = []
     order = sorted(guessed)
     i = 0

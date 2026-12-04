@@ -28,7 +28,7 @@ REF = ["--eq=0", "--no-backprop", "--trans-ext=no", "--sat-prepro=no"]
 OK_RC = {0, 10, 20, 30}
 MAX_OUT = 64 << 20
 BAD_OUT = ["AddressSanitizer", "LeakSanitizer", "runtime error:", "Assertion", "*** ERROR"]
-TASKS = ["enum", "opt", "proj"]
+TASKS = ["solve", "enum", "opt", "proj"]
 OPT_ERR = ["*** ERROR: (clingo): <config>", "*** ERROR: (clingo): In context",
            "*** ERROR: (clasp): <config>", "*** ERROR: (clasp): In context"]
 # already reported, see bugs/; --no-known turns this off
@@ -142,10 +142,11 @@ class Result:
         self.more = m.get("More", "no")
         self.optimum = tuple(m["Costs"]) if "Costs" in m else None
         self.opt_found = m.get("Optimum") == "yes"
+        self.optimal = m.get("Optimal")
         self.stats = js.get("Stats", {})
 
 
-def solve(binary, inputs, opts, pre=(), ref=False):
+def solve(binary, inputs, opts, pre=(), ref=False, complete=True):
     cmd = [binary, *pre, "--outf=2", *opts, *inputs]
     try:
         js = run(cmd)
@@ -158,7 +159,8 @@ def solve(binary, inputs, opts, pre=(), ref=False):
         res = Result(json.loads(js), cmd)
     except (json.JSONDecodeError, KeyError) as e:
         raise Bug(f"bad JSON output ({e})\n--> {cmd_str(cmd)}")
-    if res.status == "UNKNOWN" or res.more != "no":
+    # optN -n k stops after k optimal models: the optimum is still proven
+    if res.status == "UNKNOWN" or (complete and res.more != "no" and not res.opt_found):
         raise Skip("unfinished: " + cmd_str(cmd))
     return res
 
@@ -206,7 +208,7 @@ def rnd_opts(task, threads_ok=True):
                  lambda: "--preserve-facts=" + random.choice(["none", "body", "symtab", "all"])]
     if threads_ok:
         pool.append(lambda: f"-t{random.randint(2, 4)},{random.choice(['compete', 'split'])}")
-    if task == "enum":
+    if task in ("solve", "enum"):
         pool.append(lambda: "--enum-mode=" + random.choice(["bt", "record"]))
     if task == "opt":
         pool += [
@@ -227,12 +229,14 @@ def rnd_opts(task, threads_ok=True):
     return opts
 
 
-def task_opts(task, cand=None):
-    if task == "opt":
-        return ["-n0", "--opt-mode=optN"]
-    if task == "proj" and cand is not None:
-        return ["-n0", "--project=" + random.choice(["auto", "show", "project", "auto,1", "show,3", "project,2"])]
-    return ["-n0"]
+def task_opts(t, cand=False):
+    """At most k models: no full enumeration, so that hard programs remain usable."""
+    if t["task"] == "opt":
+        return ["--opt-mode=opt", "-n0"] if t["k"] == 1 else ["--opt-mode=optN", f"-n{t['k']}"]
+    if t["task"] == "proj":
+        mode = random.choice(["auto", "show", "project", "auto,1", "show,3", "project,2"]) if cand else "show"
+        return [f"-n{t['k']}", "--project=" + mode]
+    return [f"-n{t['k']}"]
 
 
 def distinct(models):
@@ -297,35 +301,79 @@ def term_conds(prog):
     return conds
 
 
-def term_consequences(t, kind, pipe):
-    """Consequences of clingo 6 show terms: conditions are evaluated on the consequences of their
-    atoms (clasp's TermOutput::isTrue), or on those of whole cubes when reified (meta20.lp's conjunction/1).
-    Returns (consequences, terms to ignore) or None if the program has none."""
-    conds = term_conds(t["prog"])
-    if not conds:
-        return None
-    if "term_ref" not in t:
+def cube_str(cube):
+    return ", ".join(("not not " if pos is None else "" if pos else "not ") + a for a, pos in cube)
+
+
+SHOW_SIG = re.compile(r"^#show (-?\w+)/0\.$", re.M)
+ATOM = re.compile(r"-?\b(?:x\d+|c\d)\b")
+
+
+def shown_universe(t):
+    """(atoms that can be shown, {show term: cubes}) of a gen.py program."""
+    if "universe" not in t:
+        text = open(t["prog"]).read()
+        explicit = re.search(r"^#show\.$", text, re.M)
+        t["universe"] = (set(SHOW_SIG.findall(text) if explicit else ATOM.findall(text)), term_conds(t["prog"]))
+    return t["universe"]
+
+
+def ref_solve(t, extra, opts, complete=False):
+    """The reference configuration on the program plus extra statements."""
+    f = unique_file("check")
+    try:
+        open(f, "w").write(open(t["prog"]).read() + "\n" + "\n".join(extra) + "\n")
+        return solve(options.clingo, [f], REF + opts, ref=True, complete=complete)
+    except Timeout as e:
+        raise Skip("check timeout") from e
+    finally:
+        os.unlink(f)
+
+
+def verify_model(t, model, costs):
+    """Is model the shown part of an answer set (with a cost of at most costs)?"""
+    key = (model, costs)
+    done = t.setdefault("verified", set())
+    if key in done:
+        return
+    atoms, terms = shown_universe(t)
+    unknown = model - atoms - set(terms)
+    if unknown:
+        raise Bug(f"model shows symbols that the program cannot show: {sorted(unknown)[:6]}")
+    extra = [f":- {'not ' if a in model else ''}{a}." for a in sorted(atoms)]
+    for j, (term, cubes) in enumerate(terms.items()):
+        extra += [f"fz_t({j}) :- {cube_str(cube)}." for cube in cubes]
+        extra.append(f":- {'not ' if term in model else ''}fz_t({j}).")
+    opt = costs is not None and t["task"] == "opt"
+    res = ref_solve(t, extra, ["--opt-mode=opt", "-n0"] if opt else ["-n1"], complete=opt)
+    if res.status == "UNSATISFIABLE":
+        raise Bug(f"not an answer set: {fmt_models([model])}")
+    if opt and res.optimum is not None and len(res.optimum) == len(costs) and res.optimum > costs:
+        raise Bug(f"model {fmt_models([model])} reported with cost {list(costs)}, its answer sets cost at least {list(res.optimum)}")
+    done.add(key)
+
+
+def ref_consequences(t, kind, pipe):
+    """Reference brave/cautious consequences: (consequences or None if unsat, show terms to ignore).
+    clingo 6 evaluates show term conditions on the consequences of their atoms (clasp's TermOutput::isTrue),
+    or of whole cubes when reified (meta20.lp's conjunction/1)."""
+    conds = term_conds(t["prog"]) if options.clingo6 else {}
+    key = "cons_" + kind
+    if key not in t:
         atoms = sorted({a for cubes in conds.values() for cube in cubes for a, _ in cube})
         extra = [f"#show fz_atom({i}) : {a}." for i, a in enumerate(atoms)]
-        extra += [f"#show fz_cube({j},{i}) : {', '.join(('not not ' if pos is None else '' if pos else 'not ') + a for a, pos in cube)}."
-                  for j, cubes in enumerate(conds.values()) for i, cube in enumerate(cubes)]
-        aug = unique_file("terms", ".lp")
-        try:
-            open(aug, "w").write(open(t["prog"]).read() + "\n".join(extra) + "\n")
-            models = solve(options.clingo, [aug], REF + ["-n0"], ref=True).models
-        finally:
-            os.unlink(aug)
-        t["term_ref"] = (atoms, models)
-    atoms, models = t["term_ref"]
-    plain = [frozenset(x for x in m if not x.startswith(("fz_", "s("))) for m in models]
-    if not models:
-        return None
-    agg = frozenset.union if kind == "brave" else frozenset.intersection
-    cons = agg(*map(frozenset, models))
-    want = set(agg(*plain))
+        for j, cubes in enumerate(conds.values()):
+            for i, cube in enumerate(cubes):
+                extra += [f"fz_c({j},{i}) :- {cube_str(cube)}.", f"#show fz_cube({j},{i}) : fz_c({j},{i})."]
+        res = ref_solve(t, extra, ["-n0", f"--enum-mode={kind}"], complete=True)
+        t[key] = (atoms, res.models[-1] if res.models else None)
+    atoms, cons = t[key]
     # the grounder turns "not not a" into "not aux" with aux :- not a, which clasp evaluates as "aux is not a
     # consequence", i.e. the result depends on the grounder's encoding
-    ignore = {term for term, cubes in conds.items() if any(pos is None for cube in cubes for _, pos in cube)}
+    ignore = frozenset(term for term, cubes in conds.items() if any(pos is None for cube in cubes for _, pos in cube))
+    if cons is None:
+        return None, ignore
+    want = {x for x in cons if not x.startswith("fz_") and x not in conds}
     for j, (term, cubes) in enumerate(conds.items()):
         if term in ignore:
             continue
@@ -337,10 +385,63 @@ def term_consequences(t, kind, pipe):
             if ok:
                 want.add(term)
                 break
-    return frozenset(want - ignore), frozenset(ignore)
+    return frozenset(want), ignore
 
 
-def compare(task, ref, cand, kind, cons_want=None):
+def check_consequences(t, cand, pipe, kind):
+    want, ignore = ref_consequences(t, kind, pipe)
+    got = cand.models[-1] - ignore if cand.models else None
+    if want != got:
+        raise Bug(f"{kind} consequences: want {sorted(want or [])} got {sorted(got or [])}")
+    atoms = sorted(shown_universe(t)[0])
+    if got is None or not atoms:
+        return
+    # one atom checked independently of the consequence enumerators
+    a = random.choice(atoms)
+    res = ref_solve(t, [f":- not {a}." if kind == "brave" else f":- {a}."], ["-n1"])
+    holds = (res.status != "UNSATISFIABLE") == (kind == "brave")
+    if (a in got) != holds:
+        raise Bug(f"{kind} consequences: {a} is{'' if a in got else ' not'} one, a solve with it "
+                  f"{'false' if kind == 'cautious' else 'true'} is {res.status}")
+
+
+def check_cand(t, ref, cand, pipe, kind):
+    """Compares a bounded (-n k) candidate run with the reference run and verifies its models."""
+    if (ref.status == "UNSATISFIABLE") != (cand.status == "UNSATISFIABLE"):
+        raise Bug(f"status mismatch: ref {ref.status} vs {cand.status}")
+    if kind in ("brave", "cautious"):
+        return check_consequences(t, cand, pipe, kind)
+    if cand.status == "UNSATISFIABLE":
+        return
+    task = t["task"]
+    if task == "opt":
+        if kind in ("text", "aspif"):
+            ref, cand = align_levels(ref, cand)
+        if ref.optimum != cand.optimum:
+            raise Bug(f"optimum mismatch: ref {ref.optimum} vs {cand.optimum}")
+        if t["k"] > 1:
+            if ref.optimal != cand.optimal:
+                raise Bug(f"number of optimal models: ref {ref.optimal} vs {cand.optimal}")
+            a, b = optimal_set(ref), optimal_set(cand)
+            if ref.more == "no" and cand.more == "no" and a != b:
+                raise Bug("optimal models differ: " + diff_msg(a, b, "ref", "cand"))
+        costs = [c if len(c) == len(t["levels"]) else None for c in cand.costs]
+    else:
+        a, b = distinct(ref.models), distinct(cand.models)
+        if ref.more == "no" and not b <= a:
+            raise Bug("models not found by the complete reference: " + diff_msg(b, a, "cand", "ref"))
+        if cand.more == "no" and not a <= b:
+            raise Bug("complete candidate misses models: " + diff_msg(a, b, "ref", "cand"))
+        if (task == "proj" or kind == "direct") and ref.number != cand.number:
+            raise Bug(f"model count mismatch: ref {ref.number} vs {cand.number}")
+        if task == "proj" and len(cand.models) != len(b):
+            raise Bug(f"projection printed duplicates: {len(cand.models)} models, {len(b)} distinct")
+        costs = [None] * len(cand.models)
+    for m, c in zip(cand.models, costs):
+        verify_model(t, m, c)
+
+
+def compare(task, ref, cand, kind):
     if (ref.status == "UNSATISFIABLE") != (cand.status == "UNSATISFIABLE"):
         raise Bug(f"status mismatch: ref {ref.status} vs {cand.status}")
     if task == "opt":
@@ -353,16 +454,15 @@ def compare(task, ref, cand, kind, cons_want=None):
             raise Bug("optimal models differ: " + diff_msg(a, b, "ref", "cand"))
         return
     a, b = distinct(ref.models), distinct(cand.models)
-    ignore = cons_want[1] if cons_want is not None else frozenset()
     if kind == "brave":
-        want = cons_want[0] if cons_want is not None else frozenset().union(*a) if a else None
-        got = cand.models[-1] - ignore if cand.models else None
+        want = frozenset().union(*a) if a else None
+        got = cand.models[-1] if cand.models else None
         if want != got:
             raise Bug(f"brave consequences: want {sorted(want or [])} got {sorted(got or [])}")
         return
     if kind == "cautious":
-        want = cons_want[0] if cons_want is not None else frozenset.intersection(*a) if a else None
-        got = cand.models[-1] - ignore if cand.models else None
+        want = frozenset.intersection(*a) if a else None
+        got = cand.models[-1] if cand.models else None
         if want != got:
             raise Bug(f"cautious consequences: want {sorted(want or [])} got {sorted(got or [])}")
         return
@@ -414,16 +514,14 @@ def run_cand(t, ref, pipe, kind, copts, binary):
             tmp = ground_to("reify", t["prog"], gopts + random.choice([[], ["--reify-sccs"]]))
             inputs = [tmp, options.meta]
             sopts = [o for o in sopts if not o.startswith("--heuristic=domain") and not o.startswith("--dom-mod")]
-        extra = task_opts(t["task"], cand=True)
-        if kind in ("brave", "cautious"):
+        extra = task_opts(t, cand=True)
+        cons = kind in ("brave", "cautious")
+        if cons:
             extra = ["-n0", f"--enum-mode={kind}"]
             sopts = [o for o in sopts if not o.startswith("--enum-mode")]
-        cand = solve(binary, inputs, sopts + extra, pre)
+        cand = solve(binary, inputs, sopts + extra, pre, complete=cons or t["task"] == "opt")
         t["last_cmd"] = cand.cmd
-        cons_want = None
-        if kind in ("brave", "cautious") and options.clingo6 and t["task"] == "enum":
-            cons_want = term_consequences(t, kind, pipe)
-        compare(t["task"], ref, cand, kind, cons_want)
+        check_cand(t, ref, cand, pipe, kind)
     finally:
         if tmp and not options.keep:
             try:
@@ -471,7 +569,7 @@ def report(t, e, pipe, kind, copts, binary):
         print(f"{YELLOW}--> failing:{NC} {cmd_str(t['last_cmd'])}")
     if pipe == "ref":
         pipe = kind = "direct"
-    check = [os.path.join(HERE, "fuzz.py"), "--check", t["prog"], "--task", t["task"], "--pipe", pipe,
+    check = [os.path.join(HERE, "fuzz.py"), "--check", t["prog"], "--task", t["task"], "-k", str(t["k"]), "--pipe", pipe,
              "--kind", kind, "--cand=" + " ".join(copts), "--clingo", binary]
     print(f"{YELLOW}--> check/minimize with:{NC} {cmd_str(check)}")
     print(f"{YELLOW}                         {NC} ./minim.py {cmd_str(check[1:])}")
@@ -484,9 +582,9 @@ def pick_cands(t):
     cands = []
     for _ in range(n):
         pipe = random.choices(["direct", "aspif", "text", "reify"],
-                              [10, 3, 2, 3 if t["reifiable"] and t["task"] == "enum" else 0])[0]
+                              [10, 3, 2, 3 if t["reifiable"] and t["task"] in ("solve", "enum") else 0])[0]
         kind = "direct" if pipe == "direct" else pipe
-        if t["task"] == "enum" and random.random() < 0.25:
+        if t["task"] in ("solve", "enum") and random.random() < 0.2:
             kind = random.choice(["brave", "cautious"])
         binary = options.asan if (options.asan and random.random() < options.asan_perc / 100) else options.clingo
         cands.append((pipe, kind, rnd_opts(t["task"], threads_ok=pipe != "reify"), binary))
@@ -507,6 +605,7 @@ def input_stats(t, ref):
     text = open(t["prog"]).read()
     xs = fstats
     xs.count("task", t["task"])
+    xs.count("models asked (-n)", t["k"])
     xs.count("size", t["size"])
     xs.size("statements", text.count("\n"))
     xs.count("cnf core", text.split("\n", 1)[0][len("% core: "):] if text.startswith("% core: ") else "none")
@@ -563,17 +662,21 @@ def check_hang(cmd, ref_time):
 
 def one_test(seed):
     random.seed(seed)
-    t = {"seed": seed, "task": options.task or random.choices(TASKS, [5, 3, 2])[0],
+    t = {"seed": seed, "task": options.task or random.choices(TASKS, [6, 1, 3, 1])[0],
          "size": options.size or random.choices(["small", "normal", "big"], [3, 6, 1])[0],
          "gseed": random.randint(0, 2**62), "reifiable": random.random() < 0.3, "neg": random.random() < 0.4}
+    t["k"] = options.k or {"solve": 1, "opt": random.choice([1, 1, 1, 2, 5, 20])}.get(
+        t["task"], random.choice([2, 3, 5, 10, 20]))
     gen_prog(t)
     print(f"{GREEN}=== seed {seed} task {t['task']} size {t['size']} file {t['prog']}{NC}")
     stats["tests"] += 1
     pipe, kind, copts, binary = "ref", "ref", [], options.clingo
     try:
-        t["ref_cmd"] = [options.clingo, "--outf=2", *REF, *task_opts(t["task"]), t["prog"]]
+        t["ref_cmd"] = [options.clingo, "--outf=2", *REF, *task_opts(t), t["prog"]]
         start = time.time()
-        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t["task"]) + ["--stats"], ref=True)
+        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t) + ["--stats"], ref=True,
+                    complete=t["task"] == "opt")
+        t["levels"] = ref.optimum or ()
         ref_time = time.time() - start
         fstats.timing("ref", ref_time)
         input_stats(t, ref)
@@ -603,7 +706,7 @@ def one_test(seed):
         if options.verbose:
             print(f"{MAGENTA}skip test: {e}{NC}")
     except Bug as e:
-        t.setdefault("ref_cmd", [options.clingo, *REF, *task_opts(t["task"]), t["prog"]])
+        t.setdefault("ref_cmd", [options.clingo, *REF, *task_opts(t), t["prog"]])
         report(t, e, pipe, kind, copts, binary)
         stats["bugs"] += 1
         if not options.keep_going:
@@ -614,12 +717,13 @@ def one_test(seed):
 
 
 def check_mode():
-    t = {"prog": options.check, "task": options.task or "enum", "reifiable": True}
+    t = {"prog": options.check, "task": options.task or "solve", "k": options.k or 1, "reifiable": True}
     copts = shlex.split(options.cand)
     binary = options.clingo
     try:
-        t["ref_cmd"] = [options.clingo, "--outf=2", *REF, *task_opts(t["task"]), t["prog"]]
-        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t["task"]), ref=True)
+        t["ref_cmd"] = [options.clingo, "--outf=2", *REF, *task_opts(t), t["prog"]]
+        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t), ref=True, complete=t["task"] == "opt")
+        t["levels"] = ref.optimum or ()
         random.seed(options.seed or 0)
         run_cand(t, ref, options.pipe, options.kind, copts, binary)
     except Skip as e:
@@ -636,8 +740,9 @@ def parse():
     p = argparse.ArgumentParser(description="Differential fuzzer for clingo")
     p.add_argument("--seed", type=int)
     p.add_argument("--only", type=int, default=2**40)
-    p.add_argument("--tout", "-t", type=float, default=5)
+    p.add_argument("--tout", "-t", type=float, default=10)
     p.add_argument("--task", choices=TASKS)
+    p.add_argument("-k", type=int, help="number of models to ask for (default: by task)")
     p.add_argument("--size", choices=["small", "normal", "big"])
     p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel20", "bin", "clingo"))
     p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan20", "bin", "clingo"))

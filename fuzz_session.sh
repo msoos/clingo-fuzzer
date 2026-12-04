@@ -15,7 +15,7 @@ if [ "$1" = "--num" ]; then
 fi
 
 CMD="./fuzz.py $*"
-BIG_CMD="./fuzz.py --size big --tout 10 $*"
+BIG_CMD="./fuzz.py --size big --tout 20 $*"
 NUM_BIG=$((NUM_WINDOWS / 3))
 [[ " $* " == *" --size"* ]] && NUM_BIG=0
 
