@@ -306,7 +306,7 @@ def cube_str(cube):
 
 
 SHOW_SIG = re.compile(r"^#show (-?\w+)/0\.$", re.M)
-ATOM = re.compile(r"-?\b(?:x\d+|c\d)\b")
+ATOM = re.compile(r"(?<![#\w-])-?[a-z_]\w*\b(?!\s*\()")
 
 
 def shown_universe(t):
@@ -314,7 +314,8 @@ def shown_universe(t):
     if "universe" not in t:
         text = open(t["prog"]).read()
         explicit = re.search(r"^#show\.$", text, re.M)
-        t["universe"] = (set(SHOW_SIG.findall(text) if explicit else ATOM.findall(text)), term_conds(t["prog"]))
+        atoms = SHOW_SIG.findall(text) if explicit else [a for a in ATOM.findall(text) if a != "not"]
+        t["universe"] = (set(atoms), term_conds(t["prog"]))
     return t["universe"]
 
 

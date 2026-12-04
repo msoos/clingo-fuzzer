@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Minimize a failing program + options with hierarchical delta debugging; same arguments as fuzz.py --check.
-# Usage: ./minim.py --check FILE --task T --pipe P --kind K --cand="OPTS" [--clingo BIN] [-j N]
+# Usage: ./minim.py --check FILE --task T --pipe P --kind K --cand="OPTS" [--clingo BIN] [-j N] [--timeout SECS]
 
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -53,9 +54,22 @@ def signature(out):
     return msg.split(":")[0]
 
 
+def run_fuzz(args, timeout):
+    """fuzz.py --check in its own process group, so that a timeout also kills its clingo runs."""
+    p = subprocess.Popen([sys.executable, FUZZ, *args, "--no-known"], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return out, p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return "", None
+
+
 class Oracle:
-    def __init__(self, args, sig, tmpdir, suffix):
-        self.args, self.sig, self.tmpdir, self.suffix = args, sig, tmpdir, suffix
+    def __init__(self, args, sig, tmpdir, suffix, timeout):
+        self.args, self.sig, self.tmpdir, self.suffix, self.timeout = args, sig, tmpdir, suffix, timeout
         self.cache = {}
         self.calls = 0
 
@@ -67,9 +81,9 @@ class Oracle:
             with os.fdopen(fd, "w") as f:
                 f.write(text)
             a = set_arg(set_arg(self.args, "--check", path), "--cand", " ".join(opts))
-            r = subprocess.run([sys.executable, FUZZ, *a, "--no-known"], capture_output=True, text=True)
+            out, rc = run_fuzz(a, self.timeout)
             os.unlink(path)
-            self.cache[key] = r.returncode == 1 and signature(r.stdout) == self.sig
+            self.cache[key] = rc == 1 and signature(out) == self.sig
         return self.cache[key]
 
 
@@ -253,25 +267,31 @@ def reduce_aspif(st, rebuild, test, pool):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     args = norm(sys.argv[1:])
     jobs = 8
     if "-j" in args:
         i = args.index("-j")
         jobs = int(args[i + 1])
         args = args[:i] + args[i + 2:]
+    timeout = 60
+    if "--timeout" in args:
+        i = args.index("--timeout")
+        timeout = float(args[i + 1])
+        args = args[:i] + args[i + 2:]
     if "--check" not in args or "--cand" not in args:
-        print("Usage: ./minim.py --check FILE --task T --pipe P --kind K --cand=\"OPTS\" [--clingo BIN] [-j N]")
+        print("Usage: ./minim.py --check FILE --task T --pipe P --kind K --cand=\"OPTS\" [--clingo BIN] [-j N] [--timeout SECS]")
         sys.exit(1)
     src = get_arg(args, "--check")
     first = set_arg(args, "--cand", get_arg(args, "--cand"))
-    r = subprocess.run([sys.executable, FUZZ, *first, "--no-known"], capture_output=True, text=True)
-    sig = signature(r.stdout)
-    if r.returncode != 1 or sig is None:
-        print("Does not fail:\n" + r.stdout[-2000:])
+    out, rc = run_fuzz(first, 10 * timeout)
+    sig = signature(out)
+    if rc != 1 or sig is None:
+        print("Does not fail:\n" + out[-2000:])
         sys.exit(1)
     print(f"Signature: {sig}")
     ext = os.path.splitext(src)[1] or ".lp"
-    oracle = Oracle(args, sig, os.path.dirname(os.path.abspath(src)), ext)
+    oracle = Oracle(args, sig, os.path.dirname(os.path.abspath(src)), ext, timeout)
     lines = [x for x in open(src).read().splitlines() if x.strip()]
     opts = shlex.split(get_arg(args, "--cand"))
 
