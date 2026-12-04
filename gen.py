@@ -12,6 +12,7 @@ p.add_argument("--opt", action="store_true", help="add #minimize / weak constrai
 p.add_argument("--proj", action="store_true", help="#project the same atoms as #show")
 p.add_argument("--reifiable", action="store_true", help="only what the meta encodings handle")
 p.add_argument("--neg", action="store_true", help="use classical negation")
+p.add_argument("--clingo6", action="store_true", help="positive conditions in disjunctions only over c/0 choice atoms")
 a = p.parse_args()
 rnd = random.Random(a.seed)
 
@@ -108,10 +109,25 @@ def rule(head, minbody=0):
     return f"{head} :- " + "; ".join(b) + "."
 
 
-def head_elem(c, e=None):
+used_c = False
+
+
+def disj_cond(maxlen=2):
+    """clingo 6 rejects positive conditions of disjunction elements that depend on the disjunction."""
+    global used_c
+    lits = []
+    for _ in range(rnd.randint(1, maxlen)):
+        s = lit()
+        if not s.startswith("not "):
+            s, used_c = f"c{rnd.randrange(3)}", True
+        lits.append(s)
+    return ", ".join(lits)
+
+
+def head_elem(c, e=None, disj=False):
     e = e or atom()
     if rnd.randint(1, 100) <= c:
-        return f"{e} : {cond(2)}"
+        return f"{e} : {disj_cond(2) if disj and a.clingo6 else cond(2)}"
     return e
 
 
@@ -124,7 +140,7 @@ def gen_rule(kind):
         return ":- " + "; ".join(body(1)) + "."
     if kind in ("disj", "condhead"):
         c = 40 if kind == "condhead" else 0
-        h = rnd.choice([" ; ", " | "]).join(head_elem(c) for _ in range(rnd.randint(2, maxhead)))
+        h = rnd.choice([" ; ", " | "]).join(head_elem(c, disj=True) for _ in range(rnd.randint(2, maxhead)))
         return rule(h)
     if kind == "choice":
         n = rnd.randint(1, maxhead)
@@ -194,5 +210,7 @@ if a.proj or rnd.random() < 0.5:
         for j in range(rnd.randint(1, 3)):
             out.append(f"#show s({j}) : {cond(2)}.")
 
+if used_c:
+    out.append("{ c0; c1; c2 }.")
 rnd.shuffle(out)
 print("\n".join(out))

@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import random
+import re
 import shlex
 import signal
 import stat
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import fuzzstats
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 RED, GREEN, YELLOW, MAGENTA, NC = "\033[31m", "\033[32m", "\033[33m", "\033[35m", "\033[0m"
@@ -39,6 +42,7 @@ def _cleanup_and_exit(_signum, _frame):
     if current_proc is not None and current_proc.poll() is None:
         current_proc.kill()
         current_proc.wait()
+    write_stats()
     sys.exit(0)
 
 
@@ -138,6 +142,7 @@ class Result:
         self.more = m.get("More", "no")
         self.optimum = tuple(m["Costs"]) if "Costs" in m else None
         self.opt_found = m.get("Optimum") == "yes"
+        self.stats = js.get("Stats", {})
 
 
 def solve(binary, inputs, opts, pre=(), ref=False):
@@ -195,9 +200,10 @@ def rnd_opts(task, threads_ok=True):
         lambda: "--update-mode=" + random.choice(["propagate", "conflict"]),
         lambda: "--learn-explicit",
         lambda: "--dom-mod=" + random.choice(["level", "pos,show", "neg,scc", "true,all", "false,disj", "init", "factor,opt"]),
-        lambda: "--keep-facts",
-        lambda: "--preserve-facts=" + random.choice(["none", "body", "symtab", "all"]),
     ]
+    if not options.clingo6:  # grounder options removed in clingo 6
+        pool += [lambda: "--keep-facts",
+                 lambda: "--preserve-facts=" + random.choice(["none", "body", "symtab", "all"])]
     if threads_ok:
         pool.append(lambda: f"-t{random.randint(2, 4)},{random.choice(['compete', 'split'])}")
     if task == "enum":
@@ -272,7 +278,64 @@ def align_levels(a, b):
     return (a, out) if swap else (out, b)
 
 
-def compare(task, ref, cand, kind):
+TERM_SHOW = re.compile(r"^#show (s\(\d+\)) : (.*)\.$", re.M)
+
+
+def term_conds(prog):
+    """gen.py's conditional show terms as {term: [cube]}, a cube being [(atom, positive)]."""
+    conds = {}
+    for term, cond in TERM_SHOW.findall(open(prog).read()):
+        cube = []
+        for lit in cond.split(", "):
+            if lit.startswith("not not "):  # equivalent to the atom in every model
+                cube.append((lit[8:], True))
+            elif lit.startswith("not "):
+                cube.append((lit[4:], False))
+            else:
+                cube.append((lit, True))
+        conds.setdefault(term, []).append(cube)
+    return conds
+
+
+def term_consequences(t, kind, pipe):
+    """Consequences of clingo 6 show terms: conditions are evaluated on the consequences of their
+    atoms (clasp's TermOutput::isTrue), or on those of whole cubes when reified (meta20.lp's conjunction/1).
+    Returns None if the program has none."""
+    conds = term_conds(t["prog"])
+    if not conds:
+        return None
+    if "term_ref" not in t:
+        atoms = sorted({a for cubes in conds.values() for cube in cubes for a, _ in cube})
+        extra = [f"#show fz_atom({i}) : {a}." for i, a in enumerate(atoms)]
+        extra += [f"#show fz_cube({j},{i}) : {', '.join(a if pos else 'not ' + a for a, pos in cube)}."
+                  for j, cubes in enumerate(conds.values()) for i, cube in enumerate(cubes)]
+        aug = unique_file("terms", ".lp")
+        try:
+            open(aug, "w").write(open(t["prog"]).read() + "\n".join(extra) + "\n")
+            models = solve(options.clingo, [aug], REF + ["-n0"], ref=True).models
+        finally:
+            os.unlink(aug)
+        t["term_ref"] = (atoms, models)
+    atoms, models = t["term_ref"]
+    plain = [frozenset(x for x in m if not x.startswith(("fz_", "s("))) for m in models]
+    if not models:
+        return None
+    agg = frozenset.union if kind == "brave" else frozenset.intersection
+    cons = agg(*map(frozenset, models))
+    want = set(agg(*plain))
+    for j, (term, cubes) in enumerate(conds.items()):
+        for i, cube in enumerate(cubes):
+            if pipe == "reify":
+                ok = f"fz_cube({j},{i})" in cons
+            else:
+                ok = all((f"fz_atom({atoms.index(a)})" in cons) == pos for a, pos in cube)
+            if ok:
+                want.add(term)
+                break
+    return frozenset(want)
+
+
+def compare(task, ref, cand, kind, cons_want=None):
     if (ref.status == "UNSATISFIABLE") != (cand.status == "UNSATISFIABLE"):
         raise Bug(f"status mismatch: ref {ref.status} vs {cand.status}")
     if task == "opt":
@@ -286,13 +349,13 @@ def compare(task, ref, cand, kind):
         return
     a, b = distinct(ref.models), distinct(cand.models)
     if kind == "brave":
-        want = frozenset().union(*a) if a else None
+        want = cons_want if cons_want is not None else frozenset().union(*a) if a else None
         got = cand.models[-1] if cand.models else None
         if want != got:
             raise Bug(f"brave consequences: want {sorted(want or [])} got {sorted(got or [])}")
         return
     if kind == "cautious":
-        want = frozenset.intersection(*a) if a else None
+        want = cons_want if cons_want is not None else frozenset.intersection(*a) if a else None
         got = cand.models[-1] if cand.models else None
         if want != got:
             raise Bug(f"cautious consequences: want {sorted(want or [])} got {sorted(got or [])}")
@@ -307,19 +370,22 @@ def compare(task, ref, cand, kind):
 
 def ground_to(fmt, prog, gopts):
     binary = options.clingo
+    if options.clingo6:
+        conv = "--convert=" + fmt + (",sccs" if "--reify-sccs" in gopts else "")
+        gopts = [o for o in gopts if o != "--reify-sccs"]
     if fmt == "aspif":
         f = unique_file("aspif", ".aspif")
-        run([binary, "--mode=gringo", *gopts, prog], f)
+        run([binary, *([conv] if options.clingo6 else ["--mode=gringo"]), *gopts, prog], f)
     elif fmt == "text":
         f = unique_file("text", ".lp")
-        run([binary, "--text", *gopts, prog], f)
+        run([binary, *([conv] if options.clingo6 else ["--text"]), *gopts, prog], f)
         if "#delayed" in open(f).read() or "#external" in open(prog).read():
             # externals with rules whose bodies gringo can only simplify on reparsing behave differently
             os.unlink(f)
             raise Skip("text output has #delayed")
     else:
         f = unique_file("reify", ".lp")
-        run([binary, "--output=reify", *gopts, prog], f)
+        run([binary, *([conv] if options.clingo6 else ["--output=reify"]), *gopts, prog], f)
     return f
 
 
@@ -336,9 +402,11 @@ def run_cand(t, ref, pipe, kind, copts, binary):
         elif pipe in ("aspif", "text"):
             tmp = ground_to(pipe, t["prog"], gopts)
             inputs = [tmp]
+            if pipe == "aspif" and options.clingo6:  # clingo 6 does not read aspif: solve it with clasp
+                binary = os.path.join(os.path.dirname(binary), "clasp")
         else:
             tmp = ground_to("reify", t["prog"], gopts + random.choice([[], ["--reify-sccs"]]))
-            inputs = [tmp, os.path.join(options.meta_dir, "meta.lp")]
+            inputs = [tmp, options.meta]
             sopts = [o for o in sopts if not o.startswith("--heuristic=domain") and not o.startswith("--dom-mod")]
         extra = task_opts(t["task"], cand=True)
         if kind in ("brave", "cautious"):
@@ -346,7 +414,10 @@ def run_cand(t, ref, pipe, kind, copts, binary):
             sopts = [o for o in sopts if not o.startswith("--enum-mode")]
         cand = solve(binary, inputs, sopts + extra, pre)
         t["last_cmd"] = cand.cmd
-        compare(t["task"], ref, cand, kind)
+        cons_want = None
+        if kind in ("brave", "cautious") and options.clingo6 and t["task"] == "enum":
+            cons_want = term_consequences(t, kind, pipe)
+        compare(t["task"], ref, cand, kind, cons_want)
     finally:
         if tmp and not options.keep:
             try:
@@ -366,6 +437,8 @@ def gen_prog(t):
         args.append("--reifiable")
     if t["neg"]:
         args.append("--neg")
+    if options.clingo6:
+        args.append("--clingo6")
     with open(t["prog"], "w") as f:
         if subprocess.call([sys.executable, *args], stdout=f) != 0:
             print(f"{RED}ERROR: generator failed: {cmd_str(args)}{NC}")
@@ -414,6 +487,63 @@ def pick_cands(t):
     return cands
 
 
+FEATURES = {
+    "choice": re.compile(r"^\s*-?\d*\s*\{", re.M), "disjunction": re.compile(r"\|"),
+    "#count": re.compile("#count"), "#sum": re.compile("#sum"), "#min": re.compile("#min[^i]"),
+    "#max": re.compile("#max[^i]"), "#minimize": re.compile("#minimize"), "weak": re.compile(":~"),
+    "condition": re.compile(r"\w : "), "not not": re.compile("not not"), "classical neg": re.compile(r"(^|[^\w])-x\d"),
+    "show term": TERM_SHOW, "#project": re.compile("#project"), "#external": re.compile("#external"),
+    "#heuristic": re.compile("#heuristic"), "#edge": re.compile("#edge"), "#show": re.compile("#show"),
+}
+
+
+def input_stats(t, ref):
+    text = open(t["prog"]).read()
+    xs = fstats
+    xs.count("task", t["task"])
+    xs.count("size", t["size"])
+    xs.size("statements", text.count("\n"))
+    for name, pat in FEATURES.items():
+        if pat.search(text):
+            xs.count("features", name)
+    xs.count("ref result", ref.status)
+    xs.size("ref models", len(ref.models))
+    lp, pr, core = (ref.stats.get(k, {}) for k in ("LP", "Problem", "Core"))
+    if lp:
+        xs.size("ground atoms", lp.get("Atoms", 0))
+        xs.size("ground rules", lp.get("Rules", {}).get("Original", 0))
+        xs.count("tight", lp.get("Tight", "?"))
+        xs.count("disjunctive", "yes" if lp.get("Disjunctions", {}).get("Original", 0) else "no")
+    if pr:
+        xs.size("solver vars", pr.get("Variables", 0))
+        xs.size("solver constraints", pr.get("Constraints", {}).get("Sum", 0))
+    if core:
+        xs.size("ref conflicts", core.get("Conflicts", 0))
+    if t["task"] == "opt" and ref.optimum is not None:
+        xs.count("opt levels", len(ref.optimum))
+        xs.size("optimal models", len(optimal_set(ref)))
+
+
+def cand_stats(pipe, kind, copts, binary, outcome, secs):
+    xs = fstats
+    asan = binary == options.asan
+    xs.count("candidate", f"{pipe}/{kind}")
+    xs.count("binary", ("asan " if asan else "") + ("clasp" if pipe == "aspif" and options.clingo6 else "clingo"))
+    xs.count("outcome", outcome)
+    xs.timing(f"cand {pipe}" + (" asan" if asan else ""), secs)
+    xs.size("options per run", len(copts))
+    for o in copts:
+        name, _, val = o.partition("=")
+        xs.count("option", name)
+        if name != "--seed" and val:
+            xs.count("option " + name, val)
+
+
+def write_stats():
+    if fstats is not None and options is not None and options.stats_json and not options.check:
+        fstats.write(options.stats_json, stats)
+
+
 def check_hang(cmd, ref_time):
     tout = 12 * options.tout
     try:
@@ -436,24 +566,33 @@ def one_test(seed):
     try:
         t["ref_cmd"] = [options.clingo, "--outf=2", *REF, *task_opts(t["task"]), t["prog"]]
         start = time.time()
-        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t["task"]), ref=True)
+        ref = solve(options.clingo, [t["prog"]], REF + task_opts(t["task"]) + ["--stats"], ref=True)
         ref_time = time.time() - start
+        fstats.timing("ref", ref_time)
+        input_stats(t, ref)
         stats["unsat" if ref.status == "UNSATISFIABLE" else "sat"] += 1
         for pipe, kind, copts, binary in pick_cands(t):
+            start, outcome = time.time(), "bug"
             try:
                 run_cand(t, ref, pipe, kind, copts, binary)
                 stats["runs"] += 1
+                outcome = "ok"
             except Timeout as e:
                 stats["skips"] += 1
+                outcome = "timeout"
                 # reify/text and ASan runs are legitimately much slower than the reference
                 if pipe in ("direct", "aspif") and binary == options.clingo and ref_time < options.tout / 50:
                     check_hang(e.cmd, ref_time)
             except Skip as e:
                 stats["skips"] += 1
+                outcome = "skip: " + str(e).split(":")[0][:40]
                 if options.verbose:
                     print(f"{MAGENTA}skip: {e}{NC}")
+            finally:
+                cand_stats(pipe, kind, copts, binary, outcome, time.time() - start)
     except Skip as e:
         stats["ref_skips"] += 1
+        fstats.count("ref result", "skip: " + str(e).split(":")[0][:40])
         if options.verbose:
             print(f"{MAGENTA}skip test: {e}{NC}")
     except Bug as e:
@@ -493,10 +632,11 @@ def parse():
     p.add_argument("--tout", "-t", type=float, default=5)
     p.add_argument("--task", choices=TASKS)
     p.add_argument("--size", choices=["small", "normal", "big"])
-    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel", "bin", "clingo"))
-    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan", "bin", "clingo"))
+    p.add_argument("--clingo", default=os.path.join(HERE, "..", "build", "rel20", "bin", "clingo"))
+    p.add_argument("--asan", default=os.path.join(HERE, "..", "build", "asan20", "bin", "clingo"))
     p.add_argument("--asan-perc", type=int, default=15, help="percent of candidate runs on the ASan binary")
-    p.add_argument("--meta-dir", default=os.path.join(HERE, "..", "examples", "reify", "common"))
+    p.add_argument("--meta-dir", default=os.path.join(HERE, "..", "examples", "reify", "common"),
+                   help="meta.lp for clingo 5; clingo 6 uses meta20.lp from here")
     p.add_argument("--outdir", default=os.path.join(HERE, "out"))
     p.add_argument("--keep", action="store_true", help="keep generated files")
     p.add_argument("--keep-going", action="store_true", help="don't stop at the first bug")
@@ -506,13 +646,26 @@ def parse():
     p.add_argument("--pipe", default="direct", choices=["direct", "aspif", "text", "reify"])
     p.add_argument("--kind", default="direct", choices=["direct", "aspif", "text", "reify", "brave", "cautious"])
     p.add_argument("--cand", default="")
+    p.add_argument("--stats-every", type=int, default=100, help="print statistics every N tests")
+    p.add_argument("--stats-json", help="write statistics here (default: OUTDIR/stats_PID.json, 'no' to disable)")
     o = p.parse_args()
+    if o.stats_json is None:
+        o.stats_json = os.path.join(o.outdir, f"stats_{os.getpid()}.json")
+    elif o.stats_json == "no":
+        o.stats_json = None
     if not os.path.isfile(o.asan):
         o.asan = None
+    try:
+        o.clingo6 = "version 6" in subprocess.run([o.clingo, "--version"], capture_output=True, text=True, env=ENV).stdout
+    except OSError:
+        o.clingo6 = False
+    o.meta = os.path.join(HERE, "meta20.lp") if o.clingo6 else os.path.join(o.meta_dir, "meta.lp")
     return o
 
 
 stats = {"sat": 0, "unsat": 0, "tests": 0, "runs": 0, "skips": 0, "ref_skips": 0, "opt_errs": 0, "known": 0, "bugs": 0}
+fstats = None
+options = None
 
 if __name__ == "__main__":
     options = parse()
@@ -520,11 +673,20 @@ if __name__ == "__main__":
     if options.check:
         options.keep = True
         check_mode()
-    for i in range(options.only):
-        seed = options.seed if options.seed is not None else int.from_bytes(os.urandom(7))
-        one_test(seed)
-        if options.seed is not None:
-            break
-        if (i + 1) % 50 == 0:
-            print(f"{GREEN}--- stats: {stats}{NC}")
+    fstats = fuzzstats.Stats()
+    try:
+        for i in range(options.only):
+            seed = options.seed if options.seed is not None else int.from_bytes(os.urandom(7))
+            one_test(seed)
+            if options.seed is not None:
+                break
+            if (i + 1) % options.stats_every == 0:
+                print(f"{GREEN}--- stats: {stats}{NC}")
+                print(fstats.summary(stats))
+                write_stats()
+    finally:
+        write_stats()
     print(f"{GREEN}--- stats: {stats}{NC}")
+    print(fstats.summary(stats))
+    if options.stats_json:
+        print(f"--- statistics written to {options.stats_json}")
