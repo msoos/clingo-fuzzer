@@ -3,7 +3,10 @@
 # One statement per line, so minim.py can delta-debug by line.
 
 import argparse
+import os
 import random
+import subprocess
+import sys
 
 p = argparse.ArgumentParser()
 p.add_argument("--seed", type=int, default=None)
@@ -16,8 +19,44 @@ p.add_argument("--clingo6", action="store_true", help="positive conditions in di
 a = p.parse_args()
 rnd = random.Random(a.seed)
 
-lo, hi = {"small": (2, 8), "normal": (4, 25), "big": (15, 80)}[a.size]
-natoms = rnd.randint(lo, hi)
+GEN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cnfgen")
+# size arguments of the CNF generators (as in count_fuzzer)
+CNF_SIZES = {
+    "small": {"biere": "5 12 1", "brummayer": "-i 3 -I 12", "csp": "-n 3 -N 6", "blocks": "-n 6 -N 16"},
+    "normal": {"biere": "8 20 2", "brummayer": "-i 3 -I 20", "csp": "-n 4 -N 10", "blocks": "-n 10 -N 35"},
+    "big": {"biere": "15 40 2", "brummayer": "-i 5 -I 30", "csp": "-n 5 -N 12", "blocks": "-n 20 -N 50"},
+}
+
+
+def gen_cnf():
+    """A structured CNF (circuits, layers, CSPs, linked blocks) from count_fuzzer's generators."""
+    gen = rnd.choice(["biere", "brummayer", "csp", "blocks"])
+    seed, size = rnd.randint(0, 10**9), CNF_SIZES[a.size][gen].split()
+    if gen == "biere":
+        exe = os.path.join(GEN, "biere-fuzz")
+        if not os.path.exists(exe):  # build once; parallel instances may race, hence the rename
+            tmp = f"{exe}.{os.getpid()}"
+            subprocess.check_call(["g++", "-O2", "-o", tmp, os.path.join(GEN, "cnf-fuzz-biere.c")])
+            os.replace(tmp, exe)
+        cmd = [exe, str(seed), "0", *size]
+    else:
+        cmd = [sys.executable, os.path.join(GEN, f"cnf-fuzz-{gen}.py"), "-s", str(seed), "-T", "0", *size]
+    nv, cls = 0, []
+    for line in subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.splitlines():
+        if line.startswith("p cnf"):
+            nv = int(line.split()[2])
+        elif line and not line.startswith("c"):
+            cls.append([int(x) for x in line.split()[:-1]])
+    return gen, max(nv, 1), cls
+
+
+# a structured CNF as the core of the program, so that the solver has to search
+core = rnd.random() < 0.75
+if core:
+    cnfgen, natoms, cnf = gen_cnf()
+else:
+    lo, hi = {"small": (2, 8), "normal": (4, 25), "big": (15, 80)}[a.size]
+    natoms = rnd.randint(lo, hi)
 nrules = rnd.randint(natoms // 2 + 1, int(natoms * 2.2) + 2)
 
 w = {k: rnd.randint(0, 10) for k in
@@ -34,6 +73,9 @@ maxbody = rnd.randint(1, 5)
 maxhead = rnd.randint(2, 5)
 maxwt = rnd.choice([1, 3, 10, 1000])
 neg_wt = rnd.choice([False, True])
+if core:
+    w["fact"] = w["constraint"] = 0
+    nrules = rnd.randint(0, {"small": 4, "normal": 8, "big": 12}[a.size])  # each may decide the program
 
 
 def atom(i=None):
@@ -63,13 +105,28 @@ def cond(maxlen=2):
     return ", ".join(lit() for _ in range(rnd.randint(1, maxlen)))
 
 
+def agg_range(fun, ws):
+    """Values the aggregate can take (mostly), so that its bound is not trivially out of reach."""
+    if rnd.random() < 0.1:
+        span = len(ws) * maxwt
+        return (-span if neg_wt else 0), span
+    if fun == "#count":
+        return 0, len(ws)
+    if fun in ("#min", "#max"):
+        return min(ws), max(ws)
+    if fun == "#sum+":
+        return 0, sum(x for x in ws if x > 0)
+    return sum(x for x in ws if x < 0), sum(x for x in ws if x > 0)
+
+
 def guards(wmin, wmax):
     rel = ["<", "<=", ">", ">=", "=", "!="]
+    out = 0.1  # bounds just outside the range
     left = right = ""
     if rnd.random() < 0.7:
-        left = f"{rnd.randint(wmin - 1, wmax + 1)} {rnd.choice(rel)} "
+        left = f"{rnd.randint(wmin - 1, wmax + 1) if rnd.random() < out else rnd.randint(wmin, wmax)} {rnd.choice(rel)} "
     if not left or rnd.random() < 0.3:
-        right = f" {rnd.choice(rel)} {rnd.randint(wmin - 1, wmax + 1)}"
+        right = f" {rnd.choice(rel)} {rnd.randint(wmin - 1, wmax + 1) if rnd.random() < out else rnd.randint(wmin, wmax)}"
     return left, right
 
 
@@ -79,13 +136,13 @@ def body_agg():
     if fun == "set":
         left, right = guards(0, n)
         return left + "{ " + "; ".join(head_elem(50, lit()) for _ in range(n)) + " }" + right
-    elems = []
+    elems, ws = [], []
     for _ in range(n):
         tid = rnd.randint(0, n)  # tuple collisions on purpose
-        t = f"{tid}" if fun == "#count" else f"{weight()},{tid}"
+        ws.append(weight())
+        t = f"{tid}" if fun == "#count" else f"{ws[-1]},{tid}"
         elems.append(f"{t} : {cond(2)}")
-    span = n * maxwt
-    left, right = guards(-span if neg_wt else 0, span)
+    left, right = guards(*agg_range(fun, ws))
     return left + fun + " { " + "; ".join(elems) + " }" + right
 
 
@@ -152,26 +209,64 @@ def gen_rule(kind):
     if kind == "headagg":
         n = rnd.randint(1, maxhead)
         fun = rnd.choice(["#count", "#sum"])
-        elems = []
+        elems, ws = [], []
         for _ in range(n):
             tid = rnd.randint(0, n)
-            t = f"{tid}" if fun == "#count" else f"{weight()},{tid}"
+            ws.append(weight())
+            t = f"{tid}" if fun == "#count" else f"{ws[-1]},{tid}"
             e = f"{t} : {atom()}"
             if rnd.randint(1, 100) <= p_cond:
                 e += f" : {cond(2)}"
             elems.append(e)
-        span = n * maxwt
-        left, right = guards(-span if neg_wt else 0, span)
+        left, right = guards(*agg_range(fun, ws))
         return rule(left + fun + " { " + "; ".join(elems) + " }" + right)
     raise ValueError(kind)
 
 
-out = []
+def gen_core():
+    """The CNF's clauses as constraints, rules, disjunctions or aggregates over partly guessed atoms."""
+    guessed = set(rnd.sample(range(natoms), int(natoms * rnd.choice([1.0, 0.9, 0.7, 0.5]))))
+    res = []
+    order = sorted(guessed)
+    i = 0
+    while i < len(order):
+        n = rnd.choice([1, 1, 1, 2, 3])
+        res.append("{ " + "; ".join(f"x{g}" for g in order[i:i + n]) + " }.")
+        i += n
+    enc = {k: rnd.randint(0, 10) for k in ["constraint", "rule", "disj", "agg"]}
+    enc["constraint"] += 5
+    def neg(l):  # the body literal falsifying clause literal l
+        return f"not x{l - 1}" if l > 0 else f"x{-l - 1}"
+    for c in cnf:
+        kind = rnd.choices(list(enc), list(enc.values()))[0]
+        pos = [l for l in c if l > 0]
+        if kind == "rule" and pos:
+            # prefer a head that is not guessed: its truth then depends on this support
+            h = min(pos, key=lambda l: ((l - 1) in guessed, rnd.random()))
+            body = [neg(l) for l in c if l != h]
+            res.append(f"x{h - 1}" + (" :- " + ", ".join(body) if body else "") + ".")
+        elif kind == "disj" and len(pos) > 1:
+            body = [neg(l) for l in c if l < 0]
+            res.append(" | ".join(f"x{l - 1}" for l in pos) + (" :- " + ", ".join(body) if body else "") + ".")
+        elif kind == "agg" and len(c) > 1:
+            lits = [f"x{l - 1}" if l > 0 else f"not x{-l - 1}" for l in c]
+            if rnd.random() < 0.5:
+                res.append(":- #count { " + "; ".join(f"{j} : {l}" for j, l in enumerate(lits)) + " } < 1.")
+            else:
+                ws = [rnd.randint(1, 3) for _ in lits]
+                res.append(f":- #sum {{ " + "; ".join(f"{w},{j} : {l}" for j, (w, l) in enumerate(zip(ws, lits))) +
+                           f" }} < {rnd.randint(1, min(ws))}.")
+        else:
+            res.append(":- " + ", ".join(neg(l) for l in c) + "." if c else ":- .")
+    return res
+
+
+out = gen_core() if core else []
 kinds = list(w)
 weights = [w[k] for k in kinds]
 for i in range(natoms):
-    if rnd.random() < 0.7:
-        out.append(rule(atom(i)) if rnd.random() < 0.8 else "{ " + atom(i) + " }.")
+    if not core and rnd.random() < 0.9:  # undefined atoms make many constraints trivially violated
+        out.append(rule(atom(i)) if rnd.random() < 0.65 else "{ " + atom(i) + " }.")
 for _ in range(nrules):
     out.append(gen_rule(rnd.choices(kinds, weights)[0]))
 
@@ -197,7 +292,9 @@ if not a.reifiable:
     if rnd.random() < 0.15:
         nodes = rnd.randint(2, 5)
         for _ in range(rnd.randint(1, 8)):
-            out.append(f"#edge ({rnd.randrange(nodes)},{rnd.randrange(nodes)}) : {cond(2)}.")
+            u = rnd.randrange(nodes)
+            v = u if rnd.random() < 0.1 else (u + rnd.randrange(1, nodes)) % nodes
+            out.append(f"#edge ({u},{v}) : {cond(2)}.")
 
 if a.proj or rnd.random() < 0.5:
     shown = sorted(rnd.sample(range(natoms), rnd.randint(0, natoms)))
@@ -213,4 +310,6 @@ if a.proj or rnd.random() < 0.5:
 if used_c:
     out.append("{ c0; c1; c2 }.")
 rnd.shuffle(out)
+if core:
+    out.insert(0, f"% core: {cnfgen}")
 print("\n".join(out))

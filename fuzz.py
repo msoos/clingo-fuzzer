@@ -509,6 +509,7 @@ def input_stats(t, ref):
     xs.count("task", t["task"])
     xs.count("size", t["size"])
     xs.size("statements", text.count("\n"))
+    xs.count("cnf core", text.split("\n", 1)[0][len("% core: "):] if text.startswith("% core: ") else "none")
     for name, pat in FEATURES.items():
         if pat.search(text):
             xs.count("features", name)

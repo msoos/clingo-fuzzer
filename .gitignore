@@ -1,3 +1,4 @@
 logs/
 out/
 __pycache__/
+cnfgen/biere-fuzz
