@@ -31,7 +31,7 @@ OPT_ERR = ["*** ERROR: (clingo): <config>", "*** ERROR: (clingo): In context",
 # already reported, see bugs/; --no-known turns this off
 KNOWN = {}
 
-options = None
+options: argparse.Namespace
 current_proc = None
 
 
